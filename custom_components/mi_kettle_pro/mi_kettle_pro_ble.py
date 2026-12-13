@@ -97,6 +97,7 @@ class MiKettleProDevice:
         self._dev_random = None
         self._received_data = {}
         self._notify_events = {}
+        self._step = "not started"
 
     @property
     def is_connected(self) -> bool:
@@ -257,24 +258,35 @@ class MiKettleProDevice:
         await self._write(UUID_AUTH_INIT, OP_AUTH_INIT_1)
         await self._write(UUID_AUTH_INIT, OP_AUTH_INIT_2)
 
+        self._step = "login request (a4 / 24000000)"
         data = await self._wait_for_data(UUID_AUTH_INIT)
-        if OP_ALREADY_LOGIN in data:
-            _LOGGER.debug("Already logged in")
+        _LOGGER.debug("Login request reply on 0010: %s", [d.hex() for d in data] or "NONE")
+        if any(OP_ALREADY_LOGIN in bytes(d) for d in data):
+            _LOGGER.debug("Already logged in (e2000000 shortcut)")
             self.is_login = True
             return
+        if not data:
+            _LOGGER.warning("No reply to the login request on 0010 within 2.5 s; continuing anyway")
 
+        self._step = "app random: prepare (0b)"
         await self._write(UUID_AUTH, OP_PREPARE_RAND, expect_in_response=ACK_READY)
 
+        self._step = "app random: frame"
         self._app_random = os.urandom(16)
         rand_payload = b"\x01\x00" + self._app_random
         await self._write(UUID_AUTH, rand_payload, expect_in_response=ACK_SUCCESS)
 
+        self._step = "device random (0d)"
         await self._wait_for_handle_response(UUID_AUTH, OP_DEV_PREPARE_RAND, self._handle_dev_random)
+        self._step = "device signature (0c)"
         await self._wait_for_handle_response(UUID_AUTH, OP_DEV_PREPARE_TOKEN, self._handle_dev_token)
 
+        self._step = "app signature: prepare (0a)"
         await self._write(UUID_AUTH, OP_PREPARE_TOKEN, expect_in_response=ACK_READY)
+        self._step = "app signature: frames"
         await self._send_app_token()
 
+        self._step = "login result (21000000)"
         await self._wait_for_handle_response(UUID_AUTH_INIT, OP_SUCCESS, self._handle_login_success)
 
     async def _handle_dev_random(self):
@@ -412,6 +424,7 @@ class MiKettleProDevice:
 
         if uuid in (UUID_AUTH.lower(), UUID_AUTH_INIT.lower()):
             key = UUID_AUTH if uuid == UUID_AUTH.lower() else UUID_AUTH_INIT
+            _LOGGER.debug("auth RX %s: %s", key[4:8], bytes(data).hex())
             self._received_data.setdefault(key, []).append(data)
             if key in self._notify_events:
                 self._notify_events[key].set()
@@ -454,13 +467,18 @@ class MiKettleProDevice:
     # --------------------------------------------------------- low-level I/O
 
     async def _write(self, uuid, data, expect_in_response=None, wait_single=True):
+        _LOGGER.debug("auth TX %s: %s", uuid[4:8], bytes(data).hex())
         await self._client.write_gatt_char(uuid, data, response=False)
         await asyncio.sleep(0.05)
 
         if expect_in_response:
             resp = await self._wait_for_data(uuid, single=wait_single)
             if expect_in_response not in resp:
-                raise ValueError(f"Expected response {expect_in_response.hex()} not received")
+                raise ValueError(
+                    f"Expected response {expect_in_response.hex()} not received "
+                    f"at step '{self._step}' (got {[bytes(r).hex() for r in resp] or 'nothing'}"
+                    f"; still queued: {self._queued_hex()})"
+                )
 
     async def _wait_for_data(self, uuid, timeout=2.5, single=True) -> list[bytes]:
         if not (uuid in self._received_data and self._received_data[uuid]):
@@ -485,7 +503,13 @@ class MiKettleProDevice:
         if expect_val in data:
             await func()
         else:
-            raise ValueError(f"Expected {expect_val.hex()} but got {[d.hex() for d in data]}")
+            raise ValueError(
+                f"Expected {expect_val.hex()} at step '{self._step}' but got "
+                f"{[bytes(d).hex() for d in data] or 'nothing'}"
+            )
+
+    def _queued_hex(self) -> dict:
+        return {k[4:8]: [bytes(x).hex() for x in v] for k, v in self._received_data.items() if v}
 
     def _extract_key_from_chunks(self, chunks: list[bytes]) -> bytes:
         key = b""
